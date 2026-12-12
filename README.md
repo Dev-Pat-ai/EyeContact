@@ -13,7 +13,7 @@ npm run dev
 
 Open the localhost URL printed by Vite. Choose **Record Video** to open the camera preview, then start and stop the recording. **Retake** opens the camera again while keeping the last clip available until a new recording is saved. You can also choose **Upload Video** or drop a file into the preview. **Download original** saves the unmodified input.
 
-Choose **Apply Eye Contact** to render at the selected strength. **Original** and **Corrected** share the playback position. **Compare** pauses at that position and lets you seek through matching frames side by side. **Inspect an adjusted frame** opens Compare at a timestamp with measurable estimated iris movement.
+Choose **Apply Eye Contact** to render at the selected strength. **Original** and **Corrected** share the playback position. In **Compare**, one set of controls plays, pauses, and seeks both videos side by side. Audio plays from the corrected preview. **Inspect an adjusted frame** opens Compare at a timestamp with measurable estimated iris movement.
 
 The progress bar follows the actual conversion in the worker. **Cancel processing** stops the current render. **Download** saves the same file you previewed. After a strength change, the previous-strength preview stays labeled and its download stays disabled until a new render succeeds. Open **Processing details** for the frame counts, skip reasons, and a downloadable log.
 

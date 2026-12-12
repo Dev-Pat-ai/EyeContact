@@ -113,10 +113,14 @@ function App() {
     if (view === next && seekTo === undefined) return
     const video = player.current
     const position = seekTo ?? video?.currentTime ?? time
-    if (previewReady) resume.current = { time: position, playing: next !== 'compare' && !!video && !video.paused }
-    video?.pause()
-    if (next === 'original' || view === 'original') setPreviewReady(false)
-    else {
+    const changingSource = (next === 'original') !== (view === 'original')
+    if (changingSource) {
+      if (previewReady) resume.current = { time: position, playing: next !== 'compare' && !!video && !video.paused }
+      pausePreview()
+      setPreviewReady(false)
+    } else {
+      if (next === 'compare') pausePreview()
+      else match.current?.pause()
       if (seekTo !== undefined && video) video.currentTime = position
       syncMatch(position)
       setTime(position)
@@ -146,7 +150,7 @@ function App() {
       }
       clearResult()
       setDiagnostics(null)
-      player.current?.pause()
+      pausePreview()
       resume.current = { time: 0, playing: false }
       setTime(0)
       setPreviewReady(false)
@@ -168,7 +172,7 @@ function App() {
     if (!clip || !previewReady || importer.current || setup.current || !renderSupported) return
     setError('')
     setNotice('')
-    player.current?.pause()
+    pausePreview()
     const request = new AbortController()
     setup.current = request
     setJob({ phase: 'prepare' })
@@ -243,25 +247,49 @@ function App() {
     resume.current = { time: 0, playing: false }
   }
 
-  function syncMatch(position: number) {
+  function syncMatch(position: number, tolerance = 0.004) {
     const original = match.current
-    if (original && original.readyState >= 1 && Math.abs(original.currentTime - position) > 0.001) {
-      original.currentTime = Math.min(position, original.duration || position)
+    if (!original || original.readyState < 1) return
+    const target = Math.min(position, original.duration || position)
+    if (Math.abs(original.currentTime - target) > tolerance) {
+      original.currentTime = target
     }
+  }
+
+  function followPlayback() {
+    const video = player.current
+    const original = match.current
+    if (!video || !original) return
+    const running = !video.paused && !video.ended && !video.seeking && video.readyState >= 3
+    if (!running) original.pause()
+    // Let both decoders play normally, with the audible preview setting the clock.
+    syncMatch(video.currentTime, running && !original.paused ? 0.055 : undefined)
+    if (running && original.paused && !original.ended && original.readyState >= 2) {
+      void original.play().catch((cause: unknown) => {
+        if (match.current !== original || (cause instanceof DOMException && cause.name === 'AbortError')) return
+        pausePreview()
+        setError('The original video could not play in Compare.')
+      })
+    }
+  }
+
+  function pausePreview() {
+    player.current?.pause()
+    match.current?.pause()
   }
 
   function playPause() {
     const video = player.current
     if (!video) return
     if (video.paused) void video.play().catch(() => setError('Playback could not start. Try opening the video again.'))
-    else video.pause()
+    else pausePreview()
   }
 
   function openCamera() {
     if (locked) return
     setError('')
     setNotice('')
-    player.current?.pause()
+    pausePreview()
     void camera.open()
   }
 
@@ -301,7 +329,7 @@ function App() {
               <div className="compare" role="group" aria-label="Preview version">
                 <button type="button" aria-pressed={view === 'original'} onClick={() => switchView('original')} disabled={!clip || cameraOpen}>Original</button>
                 <button type="button" aria-pressed={view === 'corrected'} onClick={() => switchView('corrected')} disabled={!result || cameraOpen} title={result ? undefined : 'Apply correction to unlock this preview'}>Corrected</button>
-                <button type="button" aria-pressed={view === 'compare'} onClick={() => switchView('compare')} disabled={!result || cameraOpen} title="Inspect matching frames side by side">Compare</button>
+                <button type="button" aria-pressed={view === 'compare'} onClick={() => switchView('compare')} disabled={!result || cameraOpen} title="Play both videos side by side">Compare</button>
               </div>
             </div>
             <div className={`stage${dragging ? ' dragging' : ''}${comparing ? ' stage-compare' : ''}`}
@@ -319,17 +347,25 @@ function App() {
               onDragLeave={() => { if (dragDepth.current > 0 && --dragDepth.current === 0) setDragging(false) }}
               onDrop={drop}>
               {comparing && <video className="match-video" ref={match} src={clip?.url} muted playsInline preload="auto"
-                aria-label="Matched original frame" onLoadedMetadata={() => syncMatch(player.current?.currentTime ?? time)} />}
+                aria-label="Original comparison video" onLoadedMetadata={() => syncMatch(player.current?.currentTime ?? time)}
+                onCanPlay={followPlayback} onError={() => {
+                  pausePreview()
+                  setError('The original video could not play in Compare.')
+                }} />}
               {clip && <video className={`main-video${cameraOpen ? ' concealed' : ''}`} ref={player} src={selectedUrl}
                 playsInline preload="auto" aria-label={`${view === 'original' ? 'Original' : 'Corrected'} video`}
                 onLoadedMetadata={loaded} onTimeUpdate={() => {
                   if (!previewReady) return
                   const position = player.current?.currentTime ?? 0
                   setTime(position)
-                  syncMatch(position)
+                  followPlayback()
                 }}
-                onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
+                onPlay={() => setPlaying(true)} onPlaying={followPlayback}
+                onPause={() => { setPlaying(false); followPlayback() }}
+                onEnded={() => { setPlaying(false); followPlayback() }}
+                onWaiting={followPlayback} onSeeking={followPlayback} onSeeked={followPlayback}
                 onError={() => {
+                  pausePreview()
                   setPreviewReady(false)
                   setError('The selected preview could not play in this browser.')
                 }} />}
@@ -352,7 +388,7 @@ function App() {
               {camera.status === 'stopping' && <span>Saving recording…</span>}
               {(camera.status === 'ready' || camera.status === 'requesting') && <button type="button" className="button secondary" onClick={camera.close}>{camera.status === 'requesting' ? 'Cancel' : 'Close camera'}</button>}
             </div> : <div className="transport">
-              {comparing ? <span className="frame-mode">Matched frames</span> : <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><i className={playing ? 'pause-icon' : 'play-icon'} /></button>}
+              <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><i className={playing ? 'pause-icon' : 'play-icon'} /></button>
               <span className="time">{readout}</span>
               <input type="range" aria-label="Seek video" aria-valuetext={readout} min="0" max={clip?.duration ?? 0} step="0.01"
                 value={Math.min(time, clip?.duration ?? 0)} disabled={!playable} onChange={(event) => {
