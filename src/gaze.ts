@@ -2,6 +2,18 @@ import type { FaceLandmarkerResult, NormalizedLandmark } from '@mediapipe/tasks-
 
 export type Strength = 'gentle' | 'stronger'
 type Point = { x: number; y: number }
+export type SkipReason =
+  | 'no-face' | 'multiple-faces' | 'tracking' | 'blink' | 'head-turn'
+  | 'large-gaze' | 'near-lens' | 'eye-detail' | 'too-small' | 'unstable'
+export type FrameDecision = {
+  detected: boolean
+  eligible: boolean
+  reason: SkipReason | null
+  proposedPx: Point | null
+  appliedPx: Point | null
+  beforePx: number | null
+  afterPx: number | null
+}
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 type Eye = {
   corner: Point
@@ -61,8 +73,7 @@ function measureEye(points: Point[], contour: (typeof contours)[number]): Eye | 
   const radius = points.slice(contour.iris + 1, contour.iris + 5)
     .reduce((sum, point) => sum + distance(point, points[contour.iris]), 0) / (4 * width)
   const upper = lidAt(top, iris.x), lower = lidAt(bottom, iris.x)
-  if (iris.x < 0.29 || iris.x > 0.71 || radius < 0.085 || radius > 0.27 ||
-    iris.y < upper + 0.015 || iris.y > lower - 0.015 || lower - upper < 0.17) return null
+  if (iris.x < 0.21 || iris.x > 0.79 || radius < 0.075 || radius > 0.28 || !Number.isFinite(lower - upper)) return null
   return { corner, axis, width, top, bottom, iris, radius, gap: lower - upper, midline: (upper + lower) / 2 }
 }
 
@@ -86,58 +97,92 @@ function eyePatch(ctx: Context, eye: Eye) {
 type Patch = NonNullable<ReturnType<typeof eyePatch>>
 
 function irisConfidence(eye: Eye, { left, top, image }: Patch) {
-  const center = eyePixel(eye, eye.iris.x, eye.iris.y)
-  const radius = eye.radius * eye.width * 0.5
-  let samples = 0, glare = 0, dark = 0
-  for (let y = Math.ceil(center.y - radius); y <= center.y + radius; y++) {
-    for (let x = Math.ceil(center.x - radius); x <= center.x + radius; x++) {
-      if (x < left || y < top || x >= left + image.width || y >= top + image.height ||
-        (x - center.x) ** 2 + (y - center.y) ** 2 > radius ** 2) continue
-      const i = ((y - top) * image.width + x - left) * 4
-      const lo = Math.min(image.data[i], image.data[i + 1], image.data[i + 2])
-      const hi = Math.max(image.data[i], image.data[i + 1], image.data[i + 2])
-      samples++
-      if (lo > 215 && hi - lo < 32) glare++
-      if (hi < 120) dark++
+  const pupil: number[] = [], surrounding: number[] = []
+  let glare = 0
+  for (let y = 0; y < image.height; y += 2) {
+    for (let x = 0; x < image.width; x += 2) {
+      const rx = left + x + 0.5 - eye.corner.x, ry = top + y + 0.5 - eye.corner.y
+      const u = (rx * eye.axis.x + ry * eye.axis.y) / eye.width
+      const v = (ry * eye.axis.x - rx * eye.axis.y) / eye.width
+      const d = Math.hypot(u - eye.iris.x, v - eye.iris.y) / eye.radius
+      if (d > 1.65 || v < lidAt(eye.top, u) + 0.012 || v > lidAt(eye.bottom, u) - 0.012) continue
+      const i = (y * image.width + x) * 4
+      const r = image.data[i], g = image.data[i + 1], b = image.data[i + 2]
+      const luma = 0.21 * r + 0.72 * g + 0.07 * b
+      if (d < 0.55) {
+        pupil.push(luma)
+        if (Math.min(r, g, b) > 208 && Math.max(r, g, b) - Math.min(r, g, b) < 34) glare++
+      } else if (d > 1.04) {
+        surrounding.push(luma)
+      }
     }
   }
-  if (samples < 5) return 0
-  return (1 - ramp(glare / samples, 0.09, 0.24)) * ramp(dark / samples, 0.08, 0.35)
+  if (pupil.length < 4 || surrounding.length < 4) return 0
+  const percentile = (values: number[], q: number) => values.sort((a, b) => a - b)[Math.floor((values.length - 1) * q)]
+  const dark = percentile(pupil, 0.35), light = percentile(surrounding, 0.63)
+  return Math.min(ramp(light - dark, 7, 24), 1 - ramp(glare / pupil.length, 0.13, 0.35))
 }
 
-function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, shift: Point) {
+function aperture(eye: Eye, u: number) {
+  const top = lidAt(eye.top, u)
+  return { top, gap: lidAt(eye.bottom, u) - top }
+}
+
+function irisDestination(eye: Eye, shift: Point) {
+  const start = aperture(eye, eye.iris.x)
+  const t = (eye.iris.y - start.top) / start.gap
+  const safeLeft = Math.min(0.24, eye.iris.x), safeRight = Math.max(0.76, eye.iris.x)
+  const u = clamp(eye.iris.x + shift.x, safeLeft, safeRight)
+  const next = aperture(eye, u)
+  const goal = (eye.iris.y + shift.y - next.top) / next.gap
+  // Keep the inverse map monotone, including on the short side of the iris during a downward look.
+  const dy = clamp(goal - t, -(t - 0.08) * 0.34, (0.92 - t) * 0.34)
+  const v = t + dy
+  const actual = { x: u - eye.iris.x, y: next.top + next.gap * v - eye.iris.y }
+  return { u, v, dx: actual.x, dy, actual }
+}
+
+function bell(value: number, low: number, anchor: number, high: number, core: number) {
+  return ramp(value, low, anchor - core) * (1 - ramp(value, anchor + core, high))
+}
+
+function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, dest: ReturnType<typeof irisDestination>) {
   const output = new ImageData(new Uint8ClampedArray(image.data), image.width, image.height)
-  const dx = shift.x * eye.width, dy = shift.y * eye.width
-  const dest = { x: eye.iris.x + shift.x, y: eye.iris.y + shift.y }
-  const margin = Math.max(0.012, 0.9 / eye.width)
+  const margin = Math.max(0.011, 0.9 / eye.width)
+  const xCore = Math.min(eye.radius * 0.52, Math.max(0.025, Math.min(dest.u - 0.06, 0.94 - dest.u) - 1.6 * Math.abs(dest.dx)))
+  const yCore = Math.min(0.08, Math.max(0.026, Math.min(dest.v - 0.04, 0.96 - dest.v) - 1.6 * Math.abs(dest.dy)))
   let changed = false
   for (let y = 1; y < image.height - 1; y++) {
     for (let x = 1; x < image.width - 1; x++) {
-      const rx = left + x - eye.corner.x, ry = top + y - eye.corner.y
+      const rx = left + x + 0.5 - eye.corner.x, ry = top + y + 0.5 - eye.corner.y
       const u = (rx * eye.axis.x + ry * eye.axis.y) / eye.width
       const v = (ry * eye.axis.x - rx * eye.axis.y) / eye.width
-      if (u <= 0.08 || u >= 0.92) continue
-      const edge = Math.min(v - lidAt(eye.top, u), lidAt(eye.bottom, u) - v)
-      const feather = ramp(edge, margin, Math.max(0.037, eye.gap * 0.24))
-      const horizontal = ramp(u, 0.08, 0.24) * (1 - ramp(u, 0.76, 0.92))
-      const local = 1 - ramp(Math.hypot(u - dest.x, (v - dest.y) * 1.15), eye.radius * 0.8, 0.49)
-      const weight = feather * horizontal * local
-      if (weight < 0.002) continue
-      const su = u - shift.x * weight, sv = v - shift.y * weight
-      if (sv < lidAt(eye.top, su) + margin || sv > lidAt(eye.bottom, su) - margin) continue
+      if (u <= 0.06 || u >= 0.94) continue
+      const here = aperture(eye, u)
+      const clearance = Math.min(v - here.top, here.top + here.gap - v)
+      if (clearance <= margin) continue
+      const t = (v - here.top) / here.gap
+      const support = bell(u, 0.06, dest.u, 0.94, xCore)
+      const side = ramp(t, 0.035, Math.min(0.19, dest.v)) * (1 - ramp(t, Math.max(0.81, dest.v), 0.965))
+      const su = u - dest.dx * support * side
+      const fromLid = aperture(eye, su)
+      const st = t - dest.dy * bell(t, 0.04, dest.v, 0.96, yCore) * support
+      const sv = fromLid.top + fromLid.gap * st
 
-      // Inverse sampling keeps one copy of the iris and leaves the original lid edges in place.
-      const sx = x - (dx * eye.axis.x - dy * eye.axis.y) * weight
-      const sy = y - (dx * eye.axis.y + dy * eye.axis.x) * weight
+      // Follow the original lid curves as pixels move across the eye, and feather the last pixel at the lid.
+      const source = eyePixel(eye, su, sv)
+      const sx = source.x - left - 0.5, sy = source.y - top - 0.5
       const ix = Math.floor(sx), iy = Math.floor(sy)
       if (ix < 0 || iy < 0 || ix + 1 >= image.width || iy + 1 >= image.height) continue
       const tx = sx - ix, ty = sy - iy
       const from = (iy * image.width + ix) * 4, to = (y * image.width + x) * 4
       const nextRow = from + image.width * 4
+      const opacity = ramp(Math.min(clearance, sv - fromLid.top, fromLid.top + fromLid.gap - sv), margin, 2.15 * margin)
       for (let c = 0; c < 3; c++) {
         const a = image.data[from + c] * (1 - tx) + image.data[from + c + 4] * tx
         const b = image.data[nextRow + c] * (1 - tx) + image.data[nextRow + c + 4] * tx
-        output.data[to + c] = a * (1 - ty) + b * ty
+        const sampled = a * (1 - ty) + b * ty
+        output.data[to + c] = image.data[to + c] + opacity * (sampled - image.data[to + c])
         changed ||= output.data[to + c] !== image.data[to + c]
       }
     }
@@ -148,11 +193,23 @@ function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, shift: Poi
 
 function headDirection(matrix: number[] | undefined) {
   if (!matrix || matrix.length !== 16) return null
-  // MediaPipe's JS result exposes packed values without the protobuf layout flag.
-  const rowMajor = Math.abs(matrix[11]) > Math.abs(matrix[14])
+  // MediaPipe's packed matrix omits the layout flag. The homogeneous last row has no translation.
+  const rowMajor = Math.hypot(matrix[12], matrix[13], matrix[14]) < 1e-5
+  if (!rowMajor && Math.hypot(matrix[3], matrix[7], matrix[11]) > 1e-5) return null
   const x = matrix[rowMajor ? 2 : 8], y = matrix[rowMajor ? 6 : 9], z = matrix[10]
   const length = Math.hypot(x, y, z)
-  return length > 0 ? { x: x / length, y: y / length } : null
+  return length > 0 && z > 0 ? { x: x / length, y: y / length } : null
+}
+
+const strengthLimits = {
+  gentle: { gain: 0.76, x: 0.093, y: 0.063 },
+  stronger: { gain: 0.97, x: 0.128, y: 0.089 },
+}
+
+function follow(previous: number, desired: number, amount: number) {
+  if (previous * desired <= 0) return desired * amount
+  // A saccade must not leave the previous frame's larger correction applied to the new fixation.
+  return Math.sign(desired) * Math.min(Math.abs(desired), Math.abs(previous + (desired - previous) * amount))
 }
 
 export class GazeCorrection {
@@ -166,63 +223,90 @@ export class GazeCorrection {
     this.visibility = 0
   }
 
-  apply(ctx: Context, result: FaceLandmarkerResult, time: number, strength: Strength) {
+  apply(ctx: Context, result: FaceLandmarkerResult, time: number, strength: Strength): FrameDecision {
     const face = result.faceLandmarks[0]
     const pose = headDirection(result.facialTransformationMatrixes[0]?.data)
-    if (result.faceLandmarks.length !== 1 || !pose || !face || face.length < 478) {
-      this.reset()
-      return false
+    const decision: FrameDecision = {
+      detected: !!face, eligible: false, reason: null, proposedPx: null, appliedPx: null, beforePx: null, afterPx: null,
     }
+    const skip = (reason: SkipReason, reset = true) => {
+      if (reset) this.reset()
+      return { ...decision, reason }
+    }
+    if (!face) return skip('no-face')
+    if (result.faceLandmarks.length > 1) return skip('multiple-faces')
+    if (!pose || face.length < 478) return skip('tracking')
     const { width, height } = ctx.canvas
     const points = face.map(({ x, y }: NormalizedLandmark) => ({ x: x * width, y: y * height }))
     const a = measureEye(points, contours[0]), b = measureEye(points, contours[1])
-    const blink = Math.max(0, ...(result.faceBlendshapes[0]?.categories ?? [])
-      .filter((category) => contours.some((eye) => eye.blink === category.categoryName))
-      .map((category) => category.score))
-    if (!a || !b || blink > 0.55 || Math.min(a.width, b.width) / Math.max(a.width, b.width) < 0.67) {
-      this.reset()
-      return false
-    }
-    const poseGate = (1 - ramp(Math.abs(pose.x), 0.18, 0.37)) * (1 - ramp(Math.abs(pose.y), 0.20, 0.37))
-    const gaze = { x: (a.iris.x + b.iris.x) / 2, y: ((a.iris.y - a.midline) + (b.iris.y - b.midline)) / 2 }
-    // Eye-local lens target accounts for the head forward axis and the lens being near frame center.
+    const expression = result.faceBlendshapes[0]?.categories ?? []
+    const score = (name: string) => expression.find((item) => item.categoryName === name)?.score ?? 0
+    const blink = Math.max(score(contours[0].blink), score(contours[1].blink))
+    if (blink > 0.49) return skip('blink')
+    if (Math.abs(pose.x) >= 0.44 || Math.abs(pose.y) >= 0.40) return skip('head-turn')
+    if (!a || !b || Math.min(a.width, b.width) / Math.max(a.width, b.width) < 0.63) return skip('tracking')
+    if (Math.min(a.gap, b.gap) < 0.142) return skip('blink')
+    const stableIris = (eye: Eye) => Math.abs(eye.iris.y - eye.midline) < 0.31 * eye.gap
+    if (!stableIris(a) || !stableIris(b) || Math.abs(a.iris.x - b.iris.x) > 0.21) return skip('tracking')
+    const poseGate = Math.min(1 - ramp(Math.abs(pose.x), 0.24, 0.44), 1 - ramp(Math.abs(pose.y), 0.23, 0.40))
+    // The canthal line alone biases pitch when one lid is shaped differently from the other.
+    // Use the aperture plus the independent up/down expression cue for confident vertical deviations.
+    const lidPitch = ((a.iris.y - a.midline) + (b.iris.y - b.midline)) / 2 + 0.025
+    const down = (score('eyeLookDownLeft') + score('eyeLookDownRight')) / 2
+    const up = (score('eyeLookUpLeft') + score('eyeLookUpRight')) / 2
+    const pitch = down - up
+    const cue = Math.sign(pitch) * Math.max(0, Math.abs(pitch) - 0.15) * 0.23
+    const cueWeight = 0.75 * ramp(Math.abs(pitch), 0.14, 0.36)
+    const gaze = { x: (a.iris.x + b.iris.x) / 2, y: lidPitch * (1 - cueWeight) + cue * cueWeight }
+    const axis = { x: (a.axis.x + b.axis.x) / 2, y: (a.axis.y + b.axis.y) / 2 }
+    const center = { x: (points[33].x + points[263].x) / 2, y: (points[33].y + points[263].y) / 2 }
+    const ray = { x: -(center.x - width / 2) / height, y: -(center.y - height / 2) / height }
+    const xError = ray.x - pose.x, yError = ray.y + pose.y
     const target = {
-      x: 0.5 - pose.x * 0.24 - (face[1].x - 0.5) * 0.08,
-      y: -0.023 + pose.y * 0.20 - (face[1].y - 0.5) * 0.06,
+      x: 0.5 + 0.36 * (xError * axis.x + yError * axis.y),
+      y: 0.14 * (yError * axis.x - xError * axis.y),
     }
     const ex = target.x - gaze.x, ey = target.y - gaze.y
-    const geometry = poseGate * (1 - ramp(blink, 0.18, 0.55)) * ramp(Math.min(a.gap, b.gap), 0.17, 0.25)
-      * (1 - ramp(Math.abs(ex), 0.105, 0.18)) * (1 - ramp(Math.abs(ey), 0.075, 0.12))
-      * (1 - ramp(Math.abs(a.iris.x - b.iris.x), 0.14, 0.23))
-    if (geometry < 0.025) {
-      this.reset()
-      return false
-    }
-
     const nose = points[1], eyeWidth = (a.width + b.width) / 2
+    decision.beforePx = Math.hypot(ex, ey) * eyeWidth
+    decision.afterPx = decision.beforePx
+    if (Math.abs(ex) >= 0.23 || Math.abs(ey) >= 0.17) return skip('large-gaze')
+    const limit = strengthLimits[strength]
+    const desired = {
+      x: clamp(ex * limit.gain * ramp(Math.abs(ex), 0.017, 0.046), -limit.x, limit.x),
+      y: clamp(ey * limit.gain * ramp(Math.abs(ey), 0.013, 0.037), -limit.y, limit.y),
+    }
+    decision.proposedPx = { x: desired.x * eyeWidth, y: desired.y * eyeWidth }
+    if (Math.hypot(desired.x, desired.y) * eyeWidth < 0.8) return skip('near-lens')
     if (this.last && (time - this.last.time > 0.14 || distance(nose, this.last.nose) > eyeWidth * 0.50 ||
-      Math.abs(eyeWidth - this.last.width) > eyeWidth * 0.24 || distance(gaze, this.last.gaze) > 0.075)) this.reset()
+      Math.abs(eyeWidth - this.last.width) > eyeWidth * 0.24)) this.reset()
     const previous = this.last
     this.last = { time, nose, width: eyeWidth, gaze }
     const pa = eyePatch(ctx, a), pb = eyePatch(ctx, b)
-    if (!pa || !pb) return false
-    const confidence = geometry * Math.min(irisConfidence(a, pa), irisConfidence(b, pb))
-    if (confidence < 0.025) {
-      this.reset()
-      return false
-    }
+    if (!pa || !pb) return skip('tracking')
+    const detail = Math.min(irisConfidence(a, pa), irisConfidence(b, pb))
+    if (detail < 0.20) return skip('eye-detail')
+    const confidence = Math.min(detail, poseGate, 1 - ramp(blink, 0.24, 0.49),
+      ramp(Math.min(a.gap, b.gap), 0.142, 0.204),
+      1 - ramp(Math.abs(ex), 0.155, 0.23), 1 - ramp(Math.abs(ey), 0.105, 0.17))
+    if (confidence < 0.16) return skip('unstable')
+    decision.eligible = true
     const dt = clamp(time - (previous?.time ?? time - 1 / 30), 1 / 240, 0.09)
-    const blend = 1 - Math.exp(-dt / 0.042)
-    this.visibility = Math.min(confidence, this.visibility + dt / 0.12)
-    const gain = strength === 'gentle' ? 0.65 : 0.86
-    const x = clamp(ex * gain * ramp(Math.abs(ex), 0.013, 0.030), -0.065, 0.065)
-    const y = clamp(ey * gain * ramp(Math.abs(ey), 0.009, 0.021), -0.028, 0.028)
-    this.shift.x = x * this.shift.x < 0 ? x * blend : this.shift.x + (x - this.shift.x) * blend
-    this.shift.y = y * this.shift.y < 0 ? y * blend : this.shift.y + (y - this.shift.y) * blend
+    const motion = previous ? distance(previous.gaze, gaze) : 0
+    const blend = 1 - Math.exp(-dt / (motion > 0.042 ? 0.017 : 0.032))
+    this.visibility = Math.min(confidence, this.visibility + dt / 0.080)
+    this.shift.x = follow(this.shift.x, desired.x, blend)
+    this.shift.y = follow(this.shift.y, desired.y, blend)
     const shift = { x: this.shift.x * this.visibility, y: this.shift.y * this.visibility }
-    if (Math.hypot(shift.x, shift.y) * Math.min(a.width, b.width) < 0.28) return false
-    const changedA = warpEye(ctx, a, pa, shift)
-    const changedB = warpEye(ctx, b, pb, shift)
-    return changedA || changedB
+    const da = irisDestination(a, shift), db = irisDestination(b, shift)
+    const actual = { x: (da.actual.x + db.actual.x) / 2, y: (da.actual.y + db.actual.y) / 2 }
+    const residual = Math.hypot(ex - actual.x, ey - actual.y) * eyeWidth
+    if (decision.beforePx - residual < Math.max(0.7, decision.beforePx * 0.14)) return skip('too-small', false)
+    const changedA = warpEye(ctx, a, pa, da)
+    const changedB = warpEye(ctx, b, pb, db)
+    if (!changedA && !changedB) return skip('too-small', false)
+    decision.appliedPx = { x: actual.x * eyeWidth, y: actual.y * eyeWidth }
+    decision.afterPx = residual
+    return decision
   }
 }

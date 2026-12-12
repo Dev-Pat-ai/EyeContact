@@ -1,14 +1,22 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import type { Strength } from './gaze'
+import type { SkipReason, Strength } from './gaze'
 import { clock, inspectClip, type Clip } from './media'
 import { useRecording } from './recording'
-import type { RenderResult, RenderUpdate } from './render'
+import type { Diagnostics, RenderResult, RenderUpdate } from './render'
 import './style.css'
 
-type View = 'original' | 'corrected'
+type View = 'original' | 'corrected' | 'compare'
 type WorkerMessage = RenderUpdate | { phase: 'done'; result: RenderResult } | { phase: 'error'; message: string }
-type CompletedRender = RenderResult & { url: string; strength: Strength }
+type CompletedRender = { format: 'mp4' | 'webm'; url: string; strength: Strength; exampleTime: number }
+
+const strengthName = { gentle: 'Gentle', stronger: 'Stronger' }
+const skipLabels: Record<SkipReason, string> = {
+  'no-face': 'No face detected', 'multiple-faces': 'Multiple faces', tracking: 'Unreliable eye landmarks',
+  blink: 'Blink or nearly closed eyes', 'head-turn': 'Strong head turn', 'large-gaze': 'Gaze deviation too large',
+  'near-lens': 'Gaze already near the lens estimate', 'eye-detail': 'Low eye contrast or glare',
+  'too-small': 'Movement below threshold', unstable: 'Low correction confidence',
+}
 
 function download(url: string, name: string) {
   const link = document.createElement('a')
@@ -17,9 +25,37 @@ function download(url: string, name: string) {
   link.click()
 }
 
+function ProcessingDetails({ report, name }: { report: Diagnostics & { strength: Strength }; name: string }) {
+  function saveLog() {
+    const log = new Blob([JSON.stringify(report)], { type: 'application/json' })
+    const url = URL.createObjectURL(log)
+    download(url, `${name}-gaze-details.json`)
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000)
+  }
+
+  return <details className="diagnostics">
+    <summary>Processing details</summary>
+    <dl>
+      <div><dt>Strength analyzed</dt><dd>{strengthName[report.strength]}</dd></div>
+      <div><dt>Frames analyzed</dt><dd>{report.frames.length.toLocaleString()}</dd></div>
+      <div><dt>Face detected</dt><dd>{report.detected.toLocaleString()}</dd></div>
+      <div><dt>Eligible for correction</dt><dd>{report.eligible.toLocaleString()}</dd></div>
+      <div><dt>Pixels moved</dt><dd>{report.modified.toLocaleString()}</dd></div>
+      <div><dt>Skipped</dt><dd>{(report.frames.length - report.modified).toLocaleString()}</dd></div>
+    </dl>
+    <ul>
+      {(Object.entries(report.skipped) as [SkipReason, number][]).map(([reason, count]) =>
+        <li key={reason}>{skipLabels[reason]} <span>{count.toLocaleString()}</span></li>)}
+    </ul>
+    <p className="setting-note">The log records proposed and applied iris movement in pixels. The lens estimate is approximate.</p>
+    <button type="button" className="text-button" onClick={saveLog}>Download frame log</button>
+  </details>
+}
+
 function App() {
   const [clip, setClip] = useState<Clip | null>(null)
   const [result, setResult] = useState<CompletedRender | null>(null)
+  const [diagnostics, setDiagnostics] = useState<(Diagnostics & { strength: Strength }) | null>(null)
   const [view, setView] = useState<View>('original')
   const [strength, setStrength] = useState<Strength>('gentle')
   const [error, setError] = useState('')
@@ -32,6 +68,7 @@ function App() {
   const [previewReady, setPreviewReady] = useState(false)
   const picker = useRef<HTMLInputElement>(null)
   const player = useRef<HTMLVideoElement>(null)
+  const match = useRef<HTMLVideoElement>(null)
   const live = useRef<HTMLVideoElement>(null)
   const worker = useRef<Worker | null>(null)
   const setup = useRef<AbortController | null>(null)
@@ -46,8 +83,11 @@ function App() {
   const camera = useRecording((file) => { void importFile(file, true) }, setError)
   const cameraOpen = camera.status !== 'closed'
   const locked = cameraOpen || importing || !!job
-  const selectedUrl = view === 'corrected' ? result?.url : clip?.url
+  const selectedUrl = view === 'original' ? clip?.url : result?.url
+  const comparing = view === 'compare' && !cameraOpen
+  const stale = !!result && result.strength !== strength
   const playable = !!clip && previewReady && !cameraOpen
+  const readout = comparing ? `${clock(time)}.${String(Math.floor((time % 1) * 100)).padStart(2, '0')}` : clock(time)
   const format = result ? (result.format === 'mp4' ? 'MP4' : 'WebM') : ''
   const name = clip?.file.name.replace(/\.[^.]+$/, '') || 'video'
 
@@ -69,17 +109,23 @@ function App() {
     return () => { video.srcObject = null }
   }, [camera.stream])
 
-  function switchView(next: View) {
-    if (view === next) return
+  function switchView(next: View, seekTo?: number) {
+    if (view === next && seekTo === undefined) return
     const video = player.current
-    if (previewReady) resume.current = { time: video?.currentTime ?? time, playing: !!video && !video.paused }
+    const position = seekTo ?? video?.currentTime ?? time
+    if (previewReady) resume.current = { time: position, playing: next !== 'compare' && !!video && !video.paused }
     video?.pause()
-    setPreviewReady(false)
+    if (next === 'original' || view === 'original') setPreviewReady(false)
+    else {
+      if (seekTo !== undefined && video) video.currentTime = position
+      syncMatch(position)
+      setTime(position)
+    }
     setView(next)
   }
 
   function clearResult() {
-    if (view === 'corrected') switchView('original')
+    if (view !== 'original') switchView('original')
     setResult(null)
     if (correctedUrl.current) URL.revokeObjectURL(correctedUrl.current)
     correctedUrl.current = ''
@@ -99,6 +145,7 @@ function App() {
         return
       }
       clearResult()
+      setDiagnostics(null)
       player.current?.pause()
       resume.current = { time: 0, playing: false }
       setTime(0)
@@ -143,9 +190,16 @@ function App() {
           setError(data.message)
           finish()
         } else if (data.phase === 'done') {
+          setDiagnostics({ ...data.result.diagnostics, strength })
+          if (!data.result.blob) {
+            if (result?.strength === strength) clearResult()
+            setNotice('No sustained correction was found at this strength. The original is still available. Open Processing details to see which frames were skipped.')
+            finish()
+            return
+          }
           if (correctedUrl.current) URL.revokeObjectURL(correctedUrl.current)
           correctedUrl.current = URL.createObjectURL(data.result.blob)
-          setResult({ ...data.result, url: correctedUrl.current, strength })
+          setResult({ format: data.result.format, url: correctedUrl.current, strength, exampleTime: data.result.exampleTime })
           if (player.current) resume.current = { time: player.current.currentTime, playing: false }
           setPreviewReady(false)
           setView('corrected')
@@ -182,10 +236,18 @@ function App() {
     if (!video || !clip) return
     const nextTime = Math.min(resume.current.time, Number.isFinite(video.duration) ? video.duration : clip.duration)
     if (nextTime > 0) video.currentTime = nextTime
+    syncMatch(nextTime)
     setTime(nextTime)
     setPreviewReady(true)
     if (resume.current.playing) void video.play().catch(() => setPlaying(false))
     resume.current = { time: 0, playing: false }
+  }
+
+  function syncMatch(position: number) {
+    const original = match.current
+    if (original && original.readyState >= 1 && Math.abs(original.currentTime - position) > 0.001) {
+      original.currentTime = Math.min(position, original.duration || position)
+    }
   }
 
   function playPause() {
@@ -213,28 +275,25 @@ function App() {
 
   let hint = 'Record or upload a video to get started.'
   if (clip && !previewReady) hint = 'Preparing the preview.'
-  if (clip && previewReady) hint = 'Apply correction to create a preview and a downloadable file.'
-  if (result) hint = `${result.corrected.toLocaleString()} of ${result.frames.toLocaleString()} frames adjusted at ${result.strength === 'gentle' ? 'Gentle' : 'Stronger'} strength.`
+  if (clip && previewReady) hint = 'The original stays available after rendering.'
+  if (result) hint = 'Use Compare to inspect both versions at the same time.'
+  if (stale) hint = `Current preview uses ${strengthName[result.strength]}. Apply again to use ${strengthName[strength]} and enable download.`
   if (cameraOpen) hint = 'Finish or close the camera to apply correction.'
   if (importing) hint = 'Checking the video and reading its duration.'
   if (!renderSupported) hint = 'Correction needs WebCodecs and OffscreenCanvas. Try a recent Chrome or Edge.'
   const jobText = job?.phase === 'render'
-    ? `Rendering preview and download · ${Math.min(100, Math.floor(job.progress * 100))}%`
+    ? `Tracking, correcting, and encoding · ${Math.min(100, Math.floor(job.progress * 100))}%`
     : job?.phase === 'model' ? 'Loading the face model' : 'Checking available video and audio codecs'
 
   return (
     <>
       <header className="app-header">
         <div className="shell header-inner">
-          <div className="brand"><span className="brand-icon" aria-hidden="true"><i /></span> Eye Contact</div>
-          <span className="privacy"><span aria-hidden="true" /> On-device processing</span>
+          <div className="brand"><span className="brand-icon" aria-hidden="true"><i /></span><span>Tingin</span><h1>Eye Contact Studio</h1></div>
+          <span className="privacy"><span aria-hidden="true" /> On this device</span>
         </div>
       </header>
       <main className="shell">
-        <div className="intro">
-          <h1>Eye Contact Studio</h1>
-          <p>Record or upload a video, then gently bring your gaze toward the camera.</p>
-        </div>
         <div className="workspace">
           <section className="preview card" aria-labelledby="preview-title">
             <div className="preview-header">
@@ -242,9 +301,11 @@ function App() {
               <div className="compare" role="group" aria-label="Preview version">
                 <button type="button" aria-pressed={view === 'original'} onClick={() => switchView('original')} disabled={!clip || cameraOpen}>Original</button>
                 <button type="button" aria-pressed={view === 'corrected'} onClick={() => switchView('corrected')} disabled={!result || cameraOpen} title={result ? undefined : 'Apply correction to unlock this preview'}>Corrected</button>
+                <button type="button" aria-pressed={view === 'compare'} onClick={() => switchView('compare')} disabled={!result || cameraOpen} title="Inspect matching frames side by side">Compare</button>
               </div>
             </div>
-            <div className={`stage${dragging ? ' dragging' : ''}`}
+            <div className={`stage${dragging ? ' dragging' : ''}${comparing ? ' stage-compare' : ''}`}
+              style={comparing && clip ? { aspectRatio: 2 * clip.width / clip.height } : undefined}
               onDragEnter={(event) => {
                 if (!event.dataTransfer.types.includes('Files')) return
                 event.preventDefault()
@@ -257,36 +318,47 @@ function App() {
               }}
               onDragLeave={() => { if (dragDepth.current > 0 && --dragDepth.current === 0) setDragging(false) }}
               onDrop={drop}>
-              {clip && <video className={cameraOpen ? 'concealed' : ''} ref={player} src={selectedUrl}
+              {comparing && <video className="match-video" ref={match} src={clip?.url} muted playsInline preload="auto"
+                aria-label="Matched original frame" onLoadedMetadata={() => syncMatch(player.current?.currentTime ?? time)} />}
+              {clip && <video className={`main-video${cameraOpen ? ' concealed' : ''}`} ref={player} src={selectedUrl}
                 playsInline preload="auto" aria-label={`${view === 'original' ? 'Original' : 'Corrected'} video`}
-                onLoadedMetadata={loaded} onTimeUpdate={() => { if (previewReady) setTime(player.current?.currentTime ?? 0) }}
+                onLoadedMetadata={loaded} onTimeUpdate={() => {
+                  if (!previewReady) return
+                  const position = player.current?.currentTime ?? 0
+                  setTime(position)
+                  syncMatch(position)
+                }}
                 onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => setPlaying(false)}
                 onError={() => {
                   setPreviewReady(false)
                   setError('The selected preview could not play in this browser.')
                 }} />}
+              {comparing && <div className="match-labels" aria-hidden="true"><span>Original</span><span>Corrected</span></div>}
+              {stale && view !== 'original' && !cameraOpen && <span className="stale-preview">Previous strength</span>}
               {camera.stream && <video className="live" ref={live} autoPlay muted playsInline aria-label="Live camera preview" />}
               {camera.status === 'requesting' && <div className="stage-message"><strong>Opening camera</strong><span>Allow camera and microphone access to continue.</span></div>}
               {camera.status === 'recording' && <div className="recording" aria-live="off"><i /> Recording <span>{clock(camera.elapsed)}</span></div>}
               {!clip && !cameraOpen && <div className="stage-message">
-                <span className="focus-graphic" aria-hidden="true"><i /><b /><em /></span>
-                <strong>{dragging ? 'Drop your video here' : 'Your video goes here'}</strong>
-                <span>{importing ? 'Opening your video…' : 'Drop a video here or choose a source.'}</span>
+                <span className="focus-graphic" aria-hidden="true"><i /></span>
+                <strong>{dragging ? 'Drop your video here' : 'Add a video'}</strong>
+                <span>{importing ? 'Opening your video…' : 'Drop an MP4 or WebM here, or choose a source.'}</span>
               </div>}
               {dragging && clip && <div className="stage-message drag-message"><strong>Drop your video here</strong></div>}
             </div>
             {cameraOpen ? <div className="camera-actions">
+              {camera.stream && <span className="mic-status" data-live={camera.mic}><i aria-hidden="true" />{camera.mic ? 'Microphone on' : 'Microphone unavailable'}</span>}
               {camera.status === 'ready' && <button type="button" className="button primary" onClick={camera.start}>Start recording</button>}
               {camera.status === 'recording' && <button type="button" className="button stop" onClick={camera.stop}>Stop recording</button>}
               {camera.status === 'stopping' && <span>Saving recording…</span>}
               {(camera.status === 'ready' || camera.status === 'requesting') && <button type="button" className="button secondary" onClick={camera.close}>{camera.status === 'requesting' ? 'Cancel' : 'Close camera'}</button>}
             </div> : <div className="transport">
-              <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><i className={playing ? 'pause-icon' : 'play-icon'} /></button>
-              <span className="time">{clock(time)}</span>
-              <input type="range" aria-label="Seek video" aria-valuetext={clock(time)} min="0" max={clip?.duration ?? 0} step="0.01"
+              {comparing ? <span className="frame-mode">Matched frames</span> : <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><i className={playing ? 'pause-icon' : 'play-icon'} /></button>}
+              <span className="time">{readout}</span>
+              <input type="range" aria-label="Seek video" aria-valuetext={readout} min="0" max={clip?.duration ?? 0} step="0.01"
                 value={Math.min(time, clip?.duration ?? 0)} disabled={!playable} onChange={(event) => {
                   const next = Number(event.currentTarget.value)
                   if (player.current) player.current.currentTime = next
+                  syncMatch(next)
                   setTime(next)
                 }} />
               <span className="time">{clock(clip?.duration ?? 0)}</span>
@@ -295,7 +367,7 @@ function App() {
               {clip ? <>
                 <div className="file-details"><strong title={clip.file.name}>{clip.file.name}</strong><span>{clock(clip.duration)} · {clip.width} × {clip.height}</span></div>
                 <button type="button" className="text-button" disabled={locked} onClick={() => download(clip.url, clip.file.name)}>Download original</button>
-              </> : <span>MP4 and WebM support depends on your browser’s codecs.</span>}
+              </> : <span>Recommended formats · MP4 and WebM</span>}
             </div>
           </section>
           <aside className="settings card" aria-label="Source and correction">
@@ -324,9 +396,10 @@ function App() {
                   <label><input type="radio" name="strength" checked={strength === 'stronger'} onChange={() => setStrength('stronger')} />Stronger</label>
                 </div>
               </fieldset>
-              <p className="setting-note">{strength === 'gentle' ? 'Subtle adjustments for small gaze deviations.' : 'A larger, bounded adjustment for small gaze deviations.'}</p>
               <button type="button" className="button primary apply" disabled={locked || !clip || !previewReady || !renderSupported} onClick={apply}>Apply Eye Contact</button>
-              {!job && <p className="setting-note" role="status">{hint}</p>}
+              {!job && <p className={`setting-note${stale ? ' stale-note' : ''}`} role="status">{hint}</p>}
+              {result && !locked && !stale && <button type="button" className="text-button example"
+                onClick={() => switchView('compare', result.exampleTime)}>Inspect an adjusted frame</button>}
               {job && <div className="job">
                 <p className="setting-note" role="status">{jobText}</p>
                 <progress aria-label="Video rendering progress" max="1" value={job.phase === 'render' ? job.progress : undefined} />
@@ -335,17 +408,14 @@ function App() {
             </section>
             <section className="settings-section export">
               <h2>Export</h2>
-              <button type="button" className="button secondary download" disabled={!result || locked} onClick={() => {
-                if (result) download(result.url, `${name}-eye-contact.${result.format}`)
+              <button type="button" className="button secondary download" disabled={!result || locked || stale} onClick={() => {
+                if (result && !stale) download(result.url, `${name}-eye-contact.${result.format}`)
               }}><i className="download-icon" aria-hidden="true" />{format ? `Download ${format}` : 'Download'}</button>
-              <p className="setting-note">{result ? 'The rendered video is ready to save.' : 'Render a corrected preview to enable download.'}</p>
+              <p className="setting-note">{stale ? 'Apply the selected strength to download.' : result ? 'Includes the original audio when present.' : 'Available after a corrected render.'}</p>
             </section>
+            {diagnostics && <ProcessingDetails report={diagnostics} name={name} />}
           </aside>
         </div>
-        <footer className="footer">
-          <span>Recordings and uploads stay on this device.</span>
-          <span>Works best with one face, good light, and a near-frontal angle.</span>
-        </footer>
       </main>
     </>
   )

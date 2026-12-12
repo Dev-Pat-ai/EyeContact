@@ -19,6 +19,7 @@ function permissionError(error: unknown) {
 function release(stream: MediaStream | null) {
   for (const track of stream?.getTracks() ?? []) {
     track.onended = null
+    track.onmute = track.onunmute = null
     track.stop()
   }
 }
@@ -27,6 +28,7 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
   const [status, setStatus] = useState<CameraStatus>('closed')
   const [stream, setStream] = useState<MediaStream | null>(null)
   const [elapsed, setElapsed] = useState(0)
+  const [mic, setMic] = useState(false)
   const pending = useRef(0)
   const current = useRef<MediaStream | null>(null)
   const recorder = useRef<MediaRecorder | null>(null)
@@ -54,6 +56,7 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
   function close() {
     dispose()
     setStream(null)
+    setMic(false)
     setStatus('closed')
   }
 
@@ -75,12 +78,15 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
         return
       }
       current.current = media
+      const updateMic = () => setMic(media.getAudioTracks().some((track) => track.enabled && !track.muted && track.readyState === 'live'))
       for (const track of media.getTracks()) {
+        if (track.kind === 'audio') track.onmute = track.onunmute = updateMic
         track.onended = () => {
           close()
           onError('The camera or microphone disconnected. Reconnect it and try recording again.')
         }
       }
+      updateMic()
       setStream(media)
       setStatus('ready')
     } catch (error) {
@@ -130,5 +136,5 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
     active.stop()
   }
 
-  return { status, stream, elapsed, open, close, start, stop }
+  return { status, stream, elapsed, mic, open, close, start, stop }
 }

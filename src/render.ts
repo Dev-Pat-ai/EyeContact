@@ -3,19 +3,27 @@ import {
   BufferTarget, Conversion, Mp4OutputFormat,
   Output, QUALITY_HIGH, VideoSample, WebMOutputFormat,
 } from 'mediabunny'
-import { GazeCorrection, type Strength } from './gaze'
+import { GazeCorrection, type FrameDecision, type SkipReason, type Strength } from './gaze'
 import { openInput } from './input'
 
 export type RenderUpdate =
   | { phase: 'model' }
   | { phase: 'render'; progress: number }
 
-export type RenderResult = {
-  blob: Blob
-  format: 'mp4' | 'webm'
-  frames: number
-  corrected: number
+export type Diagnostics = {
+  frames: Array<FrameDecision & { time: number }>
+  detected: number
+  eligible: number
+  modified: number
+  skipped: Partial<Record<SkipReason, number>>
 }
+
+export type RenderResult = ({ blob: Blob; format: 'mp4' | 'webm'; exampleTime: number } | { blob: null; format: null }) & {
+  diagnostics: Diagnostics
+}
+
+const blankDiagnostics = (): Diagnostics => ({ frames: [], detected: 0, eligible: 0, modified: 0, skipped: {} })
+const usefulRun = 0.15
 
 function canvas(width: number, height: number, readOften = false) {
   const ctx = new OffscreenCanvas(width, height).getContext('2d', {
@@ -48,7 +56,8 @@ export async function renderVideo(
   let tracking: OffscreenCanvasRenderingContext2D | undefined
   let thumbnail: OffscreenCanvasRenderingContext2D | undefined
   const correction = new GazeCorrection()
-  let frames = 0, corrected = 0
+  let diagnostics = blankDiagnostics()
+  let usefulSeconds = 0, currentRun = 0, exampleTime = 0, exampleMovement = 0
   let previous: Uint8ClampedArray | undefined
 
   const processFrame = (sample: VideoSample) => {
@@ -65,11 +74,29 @@ export async function renderVideo(
     view.drawImage(frame.canvas, 0, 0, view.canvas.width, view.canvas.height)
     small.drawImage(view.canvas, 0, 0, 16, 12)
     const signature = small.getImageData(0, 0, 16, 12).data
-    if (sceneChanged(previous, signature)) correction.reset()
+    if (sceneChanged(previous, signature)) {
+      correction.reset()
+      currentRun = 0
+    }
     previous = signature
     const result = tracker!.detect(view.canvas)
-    if (correction.apply(frame, result, sample.timestamp, strength)) corrected++
-    frames++
+    const decision = correction.apply(frame, result, sample.timestamp, strength)
+    diagnostics.frames.push({ time: sample.timestamp, ...decision })
+    if (decision.detected) diagnostics.detected++
+    if (decision.eligible) diagnostics.eligible++
+    if (decision.reason) {
+      diagnostics.skipped[decision.reason] = (diagnostics.skipped[decision.reason] ?? 0) + 1
+      currentRun = 0
+    } else {
+      diagnostics.modified++
+      currentRun += Math.min(sample.duration || 1 / 30, 0.08)
+      usefulSeconds = Math.max(usefulSeconds, currentRun)
+      const movement = (decision.beforePx ?? 0) - (decision.afterPx ?? 0)
+      if (currentRun >= usefulRun && movement > exampleMovement) {
+        exampleMovement = movement
+        exampleTime = sample.timestamp
+      }
+    }
     return frame.canvas
   }
 
@@ -135,7 +162,8 @@ export async function renderVideo(
             throw new Error('Could not load the local face model. Run npm run setup or check that the vision assets are deployed.', { cause: error })
           }
         }
-        frames = corrected = 0
+        diagnostics = blankDiagnostics()
+        usefulSeconds = currentRun = exampleTime = exampleMovement = 0
         previous = undefined
         correction.reset()
         report({ phase: 'render', progress: 0 })
@@ -154,15 +182,15 @@ export async function renderVideo(
         lastError = error
         continue
       }
-      if (!target.buffer || !frames) throw new Error('No video frames could be rendered.')
-      if (!corrected) {
-        throw new Error('No frames qualified for correction. Try a well-lit clip of one person looking slightly away from the lens.')
+      if (!target.buffer || !diagnostics.frames.length) throw new Error('No video frames could be rendered.')
+      if (diagnostics.modified < 4 || usefulSeconds < usefulRun) {
+        return { blob: null, format: null, diagnostics }
       }
       return {
         blob: new Blob([target.buffer], { type: `video/${candidate.format}` }),
         format: candidate.format,
-        frames,
-        corrected,
+        exampleTime,
+        diagnostics,
       }
     }
     const message = lastError
