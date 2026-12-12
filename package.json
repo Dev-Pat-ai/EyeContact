@@ -1,0 +1,31 @@
+{
+  "dependencies": {
+    "@mediapipe/tasks-vision": "1.4.0",
+    "mediabunny": "1.66.7",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  },
+  "devDependencies": {
+    "@types/react": "19.3.3",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.1",
+    "typescript": "7.0.2",
+    "vite": "8.4.2"
+  },
+  "name": "eye-contact-studio",
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "setup": "node scripts/setup-model.mjs",
+    "predev": "npm run setup",
+    "dev": "vite",
+    "prebuild": "npm run setup",
+    "build": "tsc && vite build",
+    "preview": "vite preview",
+    "test": "node --disable-warning=ExperimentalWarning --experimental-strip-types --test tests/gaze.test.mjs"
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
+  "private": true
+}

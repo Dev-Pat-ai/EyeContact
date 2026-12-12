@@ -1,0 +1,10 @@
+node_modules/
+dist/
+/public/vision/
+/public/third-party/
+.env*
+*.mp4
+*.webm
+*.mov
+*.mkv
+*.wav
