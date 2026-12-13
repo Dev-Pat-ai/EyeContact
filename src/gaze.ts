@@ -2,6 +2,8 @@ import type { FaceLandmarkerResult, NormalizedLandmark } from '@mediapipe/tasks-
 
 export type Strength = 'gentle' | 'stronger'
 type Point = { x: number; y: number }
+// Unit direction in screen coordinates, relative to the ray toward the lens.
+export type GazeDirection = Point & { z: number }
 export type SkipReason =
   | 'no-face' | 'multiple-faces' | 'tracking' | 'blink' | 'head-turn'
   | 'large-gaze' | 'near-lens' | 'eye-detail' | 'too-small' | 'unstable'
@@ -13,6 +15,7 @@ export type FrameDecision = {
   appliedPx: Point | null
   beforePx: number | null
   afterPx: number | null
+  gazeDegrees?: Point
 }
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D
 type Eye = {
@@ -135,8 +138,8 @@ function irisDestination(eye: Eye, shift: Point) {
   const u = clamp(eye.iris.x + shift.x, safeLeft, safeRight)
   const next = aperture(eye, u)
   const goal = (eye.iris.y + shift.y - next.top) / next.gap
-  // Keep the inverse map monotone, including on the short side of the iris during a downward look.
-  const dy = clamp(goal - t, -(t - 0.08) * 0.34, (0.92 - t) * 0.34)
+  // Leave room to resample on both sides of the pupil without crossing a lid.
+  const dy = clamp(goal - t, -(t - 0.08) * 0.50, (0.92 - t) * 0.50)
   const v = t + dy
   const actual = { x: u - eye.iris.x, y: next.top + next.gap * v - eye.iris.y }
   return { u, v, dx: actual.x, dy, actual }
@@ -146,11 +149,19 @@ function bell(value: number, low: number, anchor: number, high: number, core: nu
   return ramp(value, low, anchor - core) * (1 - ramp(value, anchor + core, high))
 }
 
-function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, dest: ReturnType<typeof irisDestination>) {
+function remapAperture(value: number, original: number, target: number) {
+  const low = 0.04, high = 0.96
+  const core = Math.min(0.13, (Math.min(original, target, 1 - original, 1 - target) - low) * 0.55)
+  if (value <= low || value >= high) return value
+  if (value < target - core) return low + (value - low) * (original - core - low) / (target - core - low)
+  if (value > target + core) return high - (high - value) * (high - original - core) / (high - target - core)
+  return value + original - target
+}
+
+function warpEye(eye: Eye, { left, top, image }: Patch, dest: ReturnType<typeof irisDestination>) {
   const output = new ImageData(new Uint8ClampedArray(image.data), image.width, image.height)
   const margin = Math.max(0.011, 0.9 / eye.width)
   const xCore = Math.min(eye.radius * 0.52, Math.max(0.025, Math.min(dest.u - 0.06, 0.94 - dest.u) - 1.6 * Math.abs(dest.dx)))
-  const yCore = Math.min(0.08, Math.max(0.026, Math.min(dest.v - 0.04, 0.96 - dest.v) - 1.6 * Math.abs(dest.dy)))
   let changed = false
   for (let y = 1; y < image.height - 1; y++) {
     for (let x = 1; x < image.width - 1; x++) {
@@ -166,18 +177,26 @@ function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, dest: Retu
       const side = ramp(t, 0.035, Math.min(0.19, dest.v)) * (1 - ramp(t, Math.max(0.81, dest.v), 0.965))
       const su = u - dest.dx * support * side
       const fromLid = aperture(eye, su)
-      const st = t - dest.dy * bell(t, 0.04, dest.v, 0.96, yCore) * support
+      // Translate the pupil core as a unit and redistribute the warp toward the lids.
+      const st = t + (remapAperture(t, dest.v - dest.dy, dest.v) - t) * support
       const sv = fromLid.top + fromLid.gap * st
 
+      // Keep the visible pupil and its highlights together. Use the aperture
+      // warp for the surrounding iris and sclera, where the mapping meets the lids.
+      const pupil = 1 - ramp(Math.hypot(u - dest.u, v - eye.iris.y - dest.actual.y) / eye.radius, 0.58, 0.88)
+      const sourceU = su + (u - dest.dx - su) * pupil
+      const sourceV = sv + (v - dest.actual.y - sv) * pupil
+      const sourceLid = aperture(eye, sourceU)
+
       // Follow the original lid curves as pixels move across the eye, and feather the last pixel at the lid.
-      const source = eyePixel(eye, su, sv)
+      const source = eyePixel(eye, sourceU, sourceV)
       const sx = source.x - left - 0.5, sy = source.y - top - 0.5
       const ix = Math.floor(sx), iy = Math.floor(sy)
       if (ix < 0 || iy < 0 || ix + 1 >= image.width || iy + 1 >= image.height) continue
       const tx = sx - ix, ty = sy - iy
       const from = (iy * image.width + ix) * 4, to = (y * image.width + x) * 4
       const nextRow = from + image.width * 4
-      const opacity = ramp(Math.min(clearance, sv - fromLid.top, fromLid.top + fromLid.gap - sv), margin, 2.15 * margin)
+      const opacity = ramp(Math.min(clearance, sourceV - sourceLid.top, sourceLid.top + sourceLid.gap - sourceV), margin, 2.15 * margin)
       for (let c = 0; c < 3; c++) {
         const a = image.data[from + c] * (1 - tx) + image.data[from + c + 4] * tx
         const b = image.data[nextRow + c] * (1 - tx) + image.data[nextRow + c + 4] * tx
@@ -187,18 +206,17 @@ function warpEye(ctx: Context, eye: Eye, { left, top, image }: Patch, dest: Retu
       }
     }
   }
-  if (changed) ctx.putImageData(output, left, top)
-  return changed
+  return changed ? output : null
 }
 
-function headDirection(matrix: number[] | undefined) {
+export function headDirection(matrix: number[] | undefined) {
   if (!matrix || matrix.length !== 16) return null
   // MediaPipe's packed matrix omits the layout flag. The homogeneous last row has no translation.
   const rowMajor = Math.hypot(matrix[12], matrix[13], matrix[14]) < 1e-5
   if (!rowMajor && Math.hypot(matrix[3], matrix[7], matrix[11]) > 1e-5) return null
   const x = matrix[rowMajor ? 2 : 8], y = matrix[rowMajor ? 6 : 9], z = matrix[10]
   const length = Math.hypot(x, y, z)
-  return length > 0 && z > 0 ? { x: x / length, y: y / length } : null
+  return length > 0 && z > 0 ? { x: x / length, y: y / length, z: z / length } : null
 }
 
 const strengthLimits = {
@@ -223,7 +241,7 @@ export class GazeCorrection {
     this.visibility = 0
   }
 
-  apply(ctx: Context, result: FaceLandmarkerResult, time: number, strength: Strength): FrameDecision {
+  apply(ctx: Context, result: FaceLandmarkerResult, time: number, strength: Strength, direction?: GazeDirection | null): FrameDecision {
     const face = result.faceLandmarks[0]
     const pose = headDirection(result.facialTransformationMatrixes[0]?.data)
     const decision: FrameDecision = {
@@ -235,7 +253,7 @@ export class GazeCorrection {
     }
     if (!face) return skip('no-face')
     if (result.faceLandmarks.length > 1) return skip('multiple-faces')
-    if (!pose || face.length < 478) return skip('tracking')
+    if (!pose || face.length < 478 || direction === null) return skip('tracking')
     const { width, height } = ctx.canvas
     const points = face.map(({ x, y }: NormalizedLandmark) => ({ x: x * width, y: y * height }))
     const a = measureEye(points, contours[0]), b = measureEye(points, contours[1])
@@ -266,15 +284,30 @@ export class GazeCorrection {
       x: 0.5 + 0.36 * (xError * axis.x + yError * axis.y),
       y: 0.14 * (yError * axis.x - xError * axis.y),
     }
-    const ex = target.x - gaze.x, ey = target.y - gaze.y
+    let ex = target.x - gaze.x, ey = target.y - gaze.y
+    let turn = 0
+    if (direction) {
+      const radius = a.radius + b.radius
+      // The projected globe is roughly twice the iris radius. Convert the
+      // camera-relative gaze vector to a displacement along the eye axes.
+      ex = -radius * (direction.x * axis.x + direction.y * axis.y)
+      ey = -radius * (direction.y * axis.x - direction.x * axis.y)
+      turn = Math.atan2(Math.hypot(direction.x, direction.y), direction.z)
+      const toDegrees = 180 / Math.PI
+      decision.gazeDegrees = {
+        x: Math.atan2(direction.x, direction.z) * toDegrees,
+        y: Math.atan2(direction.y, direction.z) * toDegrees,
+      }
+    }
     const nose = points[1], eyeWidth = (a.width + b.width) / 2
     decision.beforePx = Math.hypot(ex, ey) * eyeWidth
     decision.afterPx = decision.beforePx
-    if (Math.abs(ex) >= 0.23 || Math.abs(ey) >= 0.17) return skip('large-gaze')
+    if (turn >= 0.28 || Math.abs(ex) >= 0.23 || Math.abs(ey) >= 0.17) return skip('large-gaze')
     const limit = strengthLimits[strength]
+    const angularGate = ramp(turn, 0.06, 0.101)
     const desired = {
-      x: clamp(ex * limit.gain * ramp(Math.abs(ex), 0.017, 0.046), -limit.x, limit.x),
-      y: clamp(ey * limit.gain * ramp(Math.abs(ey), 0.013, 0.037), -limit.y, limit.y),
+      x: clamp(ex * limit.gain * (direction ? angularGate : ramp(Math.abs(ex), 0.017, 0.046)), -limit.x, limit.x),
+      y: clamp(ey * limit.gain * (direction ? angularGate : ramp(Math.abs(ey), 0.013, 0.037)), -limit.y, limit.y),
     }
     decision.proposedPx = { x: desired.x * eyeWidth, y: desired.y * eyeWidth }
     if (Math.hypot(desired.x, desired.y) * eyeWidth < 0.8) return skip('near-lens')
@@ -288,7 +321,7 @@ export class GazeCorrection {
     if (detail < 0.20) return skip('eye-detail')
     const confidence = Math.min(detail, poseGate, 1 - ramp(blink, 0.24, 0.49),
       ramp(Math.min(a.gap, b.gap), 0.142, 0.204),
-      1 - ramp(Math.abs(ex), 0.155, 0.23), 1 - ramp(Math.abs(ey), 0.105, 0.17))
+      1 - ramp(turn, 0.21, 0.28), 1 - ramp(Math.abs(ex), 0.155, 0.23), 1 - ramp(Math.abs(ey), 0.105, 0.17))
     if (confidence < 0.16) return skip('unstable')
     decision.eligible = true
     const dt = clamp(time - (previous?.time ?? time - 1 / 30), 1 / 240, 0.09)
@@ -302,9 +335,11 @@ export class GazeCorrection {
     const actual = { x: (da.actual.x + db.actual.x) / 2, y: (da.actual.y + db.actual.y) / 2 }
     const residual = Math.hypot(ex - actual.x, ey - actual.y) * eyeWidth
     if (decision.beforePx - residual < Math.max(0.7, decision.beforePx * 0.14)) return skip('too-small', false)
-    const changedA = warpEye(ctx, a, pa, da)
-    const changedB = warpEye(ctx, b, pb, db)
-    if (!changedA && !changedB) return skip('too-small', false)
+    const editedA = warpEye(a, pa, da)
+    const editedB = warpEye(b, pb, db)
+    if (!editedA || !editedB) return skip('too-small', false)
+    ctx.putImageData(editedA, pa.left, pa.top)
+    ctx.putImageData(editedB, pb.left, pb.top)
     decision.appliedPx = { x: actual.x * eyeWidth, y: actual.y * eyeWidth }
     decision.afterPx = residual
     return decision

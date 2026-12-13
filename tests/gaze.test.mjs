@@ -73,12 +73,12 @@ function irisCenter(pixels, origin) {
   return { x: sumX / count, y: sumY / count }
 }
 
-function settled(options = {}, strength = 'gentle') {
+function settled(options = {}, strength = 'gentle', direction) {
   const correction = new GazeCorrection()
   for (let frame = 0; frame < 8; frame++) {
     const { context, pixels, result } = fixture(options)
     const before = pixels.slice()
-    const decision = correction.apply(context, result, frame / 30, strength)
+    const decision = correction.apply(context, result, frame / 30, strength, direction)
     if (frame === 7) return { correction, pixels, before, decision }
   }
 }
@@ -134,4 +134,25 @@ test('blinks, strong turns, poor eye contrast, and glare leave source pixels unt
     assert.deepEqual(pixels, before)
   }
   assert.equal(settled({ dark: 18, contrast: 38 }).decision.reason, null)
+})
+
+test('camera-relative gaze redirects both irises and preserves blinks and deliberate glances', () => {
+  const direction = { x: 0.16, y: 0.13, z: 0.9785 }
+  const { pixels, before, decision } = settled({ irisX: 35 }, 'gentle', direction)
+  assert.equal(decision.reason, null)
+  for (const origin of origins) {
+    const initial = irisCenter(before, origin)
+    const corrected = irisCenter(pixels, origin)
+    assert(initial.x - corrected.x > 1.5)
+    assert(initial.y - corrected.y > 1.2)
+  }
+  for (const [options, gaze, reason] of [
+    [{ blink: true }, direction, 'blink'],
+    [{}, { x: -0.17, y: -0.28, z: 0.9448 }, 'large-gaze'],
+    [{}, { x: 0.02, y: -0.02, z: 0.9996 }, 'near-lens'],
+  ]) {
+    const frame = settled(options, 'gentle', gaze)
+    assert.equal(frame.decision.reason, reason)
+    assert.deepEqual(frame.pixels, frame.before)
+  }
 })

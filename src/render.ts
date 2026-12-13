@@ -4,6 +4,7 @@ import {
   Output, QUALITY_HIGH, VideoSample, WebMOutputFormat,
 } from 'mediabunny'
 import { GazeCorrection, type FrameDecision, type SkipReason, type Strength } from './gaze'
+import { GazeModel } from './gaze-model'
 import { openInput } from './input'
 
 export type RenderUpdate =
@@ -20,6 +21,29 @@ export type Diagnostics = {
 
 export type RenderResult = ({ blob: Blob; format: 'mp4' | 'webm'; exampleTime: number } | { blob: null; format: null }) & {
   diagnostics: Diagnostics
+}
+
+const candidates = [
+  { format: 'mp4', video: 'avc', audio: 'aac' },
+  { format: 'webm', video: 'vp9', audio: 'opus' },
+  { format: 'webm', video: 'vp8', audio: 'opus' },
+] as const
+type CodecCandidate = (typeof candidates)[number]
+
+export class RenderError extends Error {
+  constructor(
+    readonly stage: string,
+    cause: unknown,
+    readonly candidate?: CodecCandidate,
+    readonly time?: number,
+    hint = '',
+  ) {
+    const codec = candidate ? ` (${candidate.format.toUpperCase()} ${candidate.video}/${candidate.audio})` : ''
+    const frame = time === undefined ? '' : ` at ${time.toFixed(3)}s`
+    const detail = cause instanceof Error || cause instanceof DOMException ? `${cause.name}: ${cause.message}` : String(cause)
+    super(`${stage}${codec}${frame}: ${detail}${hint ? ` ${hint}` : ''}`, { cause })
+    this.name = 'RenderError'
+  }
 }
 
 const blankDiagnostics = (): Diagnostics => ({ frames: [], detected: 0, eligible: 0, modified: 0, skipped: {} })
@@ -50,8 +74,9 @@ export async function renderVideo(
   assets: string,
   report: (update: RenderUpdate) => void,
 ): Promise<RenderResult> {
-  const input = openInput(file)
+  let input: ReturnType<typeof openInput> | undefined
   let tracker: FaceLandmarker | undefined
+  let gazeModel: GazeModel | undefined
   let frame: OffscreenCanvasRenderingContext2D | undefined
   let tracking: OffscreenCanvasRenderingContext2D | undefined
   let thumbnail: OffscreenCanvasRenderingContext2D | undefined
@@ -60,7 +85,7 @@ export async function renderVideo(
   let usefulSeconds = 0, currentRun = 0, exampleTime = 0, exampleMovement = 0
   let previous: Uint8ClampedArray | undefined
 
-  const processFrame = (sample: VideoSample) => {
+  const processFrame = async (sample: VideoSample, candidate: CodecCandidate) => {
     if (!frame || frame.canvas.width !== sample.displayWidth || frame.canvas.height !== sample.displayHeight) {
       frame = canvas(sample.displayWidth, sample.displayHeight)
       const ratio = Math.min(1, 960 / Math.max(sample.displayWidth, sample.displayHeight))
@@ -79,8 +104,24 @@ export async function renderVideo(
       currentRun = 0
     }
     previous = signature
-    const result = tracker!.detect(view.canvas)
-    const decision = correction.apply(frame, result, sample.timestamp, strength)
+    let result: ReturnType<FaceLandmarker['detect']>
+    try {
+      result = tracker!.detect(view.canvas)
+    } catch (cause) {
+      // MediaPipe uploads the input through WebGL even with CPU inference.
+      const probe = new OffscreenCanvas(1, 1)
+      const hint = probe.getContext('webgl2') || probe.getContext('webgl')
+        ? ''
+        : 'The browser could not create a WebGL context in the video worker.'
+      throw new RenderError('Detect face', cause, candidate, sample.timestamp, hint)
+    }
+    let direction
+    try {
+      direction = await gazeModel!.estimate(frame.canvas, result)
+    } catch (cause) {
+      throw new RenderError('Estimate gaze', cause, candidate, sample.timestamp)
+    }
+    const decision = correction.apply(frame, result, sample.timestamp, strength, direction)
     diagnostics.frames.push({ time: sample.timestamp, ...decision })
     if (decision.detected) diagnostics.detected++
     if (decision.eligible) diagnostics.eligible++
@@ -101,23 +142,23 @@ export async function renderVideo(
   }
 
   try {
+    input = openInput(file)
     const video = await input.getPrimaryVideoTrack()
-    if (!video || !(await video.canDecode())) {
-      throw new Error('The video codec cannot be decoded for correction in this browser. Try an H.264 MP4 or a VP8/VP9 WebM.')
+    if (!video) throw new Error('The input has no video track.')
+    if (!(await video.canDecode())) {
+      throw new Error(`The browser cannot decode the input video codec (${await video.getCodec() ?? 'unknown'}).`)
     }
     const oddSize = (await video.getCodedWidth()) % 2 !== 0 || (await video.getCodedHeight()) % 2 !== 0
     const audio = await input.getAudioTracks()
-    const candidates = [
-      { format: 'mp4', muxer: new Mp4OutputFormat(), video: 'avc', audio: 'aac' },
-      { format: 'webm', muxer: new WebMOutputFormat(), video: 'vp9', audio: 'opus' },
-      { format: 'webm', muxer: new WebMOutputFormat(), video: 'vp8', audio: 'opus' },
-    ] as const
-    let lastError: unknown
+    const failures: RenderError[] = []
     for (const candidate of candidates) {
-      const target = new BufferTarget()
-      const output = new Output({ format: candidate.muxer, target })
-      let conversion: Conversion
+      let output: Output | undefined
+      let conversion: Conversion | undefined
+      let stage = 'Configure conversion'
       try {
+        const target = new BufferTarget()
+        const format = candidate.format === 'mp4' ? new Mp4OutputFormat() : new WebMOutputFormat()
+        output = new Output({ format, target })
         conversion = await Conversion.init({
           input,
           output,
@@ -128,40 +169,46 @@ export async function renderVideo(
             allowTransformationMetadata: false,
             // Some hardware decoders reject odd-sized VPx clips even when the codec is supported.
             hardwareAcceleration: oddSize ? 'prefer-software' : 'no-preference',
-            process: processFrame,
+            process: async (sample) => {
+              try {
+                return await processFrame(sample, candidate)
+              } catch (cause) {
+                if (cause instanceof RenderError) throw cause
+                throw new RenderError('Process frame', cause, candidate, sample.timestamp)
+              }
+            },
           } : { discard: true },
           audio: { codec: candidate.audio },
           tags: {},
           showWarnings: false,
         })
-      } catch (error) {
-        lastError = error
-        await output.cancel()
-        continue
-      }
-      const ids = new Set(conversion.utilizedTracks.map((track) => track.id))
-      if (!conversion.isValid || !ids.has(video.id) || audio.some((track) => !ids.has(track.id))) {
-        await conversion.cancel()
-        continue
-      }
-      try {
-        if (!tracker) {
-          report({ phase: 'model' })
-          try {
-            const files = await FilesetResolver.forVisionTasks(assets, true)
-            tracker = await FaceLandmarker.createFromOptions(files, {
-              baseOptions: { modelAssetPath: `${assets}/face_landmarker.task`, delegate: 'CPU' },
-              runningMode: 'IMAGE',
-              numFaces: 2,
-              minFaceDetectionConfidence: 0.55,
-              minFacePresenceConfidence: 0.55,
-              outputFaceBlendshapes: true,
-              outputFacialTransformationMatrixes: true,
-            })
-          } catch (error) {
-            throw new Error('Could not load the local face model. Run npm run setup or check that the vision assets are deployed.', { cause: error })
-          }
+        const ids = new Set(conversion.utilizedTracks.map((track) => track.id))
+        const missing = [video, ...audio].filter((track) => !ids.has(track.id))
+        if (!conversion.isValid || missing.length) {
+          const reasons = conversion.discardedTracks
+            .filter(({ track }) => missing.some(({ id }) => id === track.id))
+            .map(({ track, reason }) => `track ${track.id}: ${reason}`)
+          throw new Error(`Conversion cannot retain the required video and audio tracks${reasons.length ? ` (${reasons.join(', ')})` : ''}.`)
         }
+        if (!tracker) {
+          stage = 'Load face model'
+          report({ phase: 'model' })
+          const files = await FilesetResolver.forVisionTasks(assets, true)
+          tracker = await FaceLandmarker.createFromOptions(files, {
+            baseOptions: { modelAssetPath: `${assets}/face_landmarker.task`, delegate: 'CPU' },
+            runningMode: 'IMAGE',
+            numFaces: 2,
+            minFaceDetectionConfidence: 0.55,
+            minFacePresenceConfidence: 0.55,
+            outputFaceBlendshapes: true,
+            outputFacialTransformationMatrixes: true,
+          })
+        }
+        if (!gazeModel) {
+          stage = 'Load gaze model'
+          gazeModel = await GazeModel.load(assets)
+        }
+        stage = 'Convert media'
         diagnostics = blankDiagnostics()
         usefulSeconds = currentRun = exampleTime = exampleMovement = 0
         previous = undefined
@@ -176,29 +223,49 @@ export async function renderVideo(
           }
         }
         await conversion.execute()
-      } catch (error) {
-        await conversion.cancel()
-        if (!tracker) throw error
-        lastError = error
-        continue
-      }
-      if (!target.buffer || !diagnostics.frames.length) throw new Error('No video frames could be rendered.')
-      if (diagnostics.modified < 4 || usefulSeconds < usefulRun) {
-        return { blob: null, format: null, diagnostics }
-      }
-      return {
-        blob: new Blob([target.buffer], { type: `video/${candidate.format}` }),
-        format: candidate.format,
-        exampleTime,
-        diagnostics,
+        stage = 'Prepare export'
+        if (!target.buffer || !diagnostics.frames.length) throw new Error('No video frames could be rendered.')
+        if (diagnostics.modified < 4 || usefulSeconds < usefulRun) {
+          return { blob: null, format: null, diagnostics }
+        }
+        return {
+          blob: new Blob([target.buffer], { type: `video/${candidate.format}` }),
+          format: candidate.format,
+          exampleTime,
+          diagnostics,
+        }
+      } catch (cause) {
+        try {
+          await conversion?.cancel()
+          if (output && output.state !== 'finalized') await output.cancel()
+        } catch (error) {
+          console.warn('Could not cancel the output.', candidate, error)
+        }
+        const error = cause instanceof RenderError ? cause : new RenderError(stage, cause, candidate)
+        if (stage === 'Load face model' || stage === 'Load gaze model' ||
+          error.stage === 'Detect face' || error.stage === 'Estimate gaze') throw error
+        failures.push(error)
       }
     }
-    const message = lastError
-      ? 'The browser could not decode or encode this clip for correction. Try an H.264 MP4 or a VP8/VP9 WebM.'
-      : 'This browser could not encode a corrected MP4 or WebM with the original audio tracks. Try a recent Chrome or Edge.'
-    throw new Error(message, { cause: lastError })
+    throw new AggregateError(failures, failures.map(({ message }) => message).join('\n'))
+  } catch (cause) {
+    if (cause instanceof RenderError || cause instanceof AggregateError) throw cause
+    throw new RenderError('Inspect input', cause)
   } finally {
-    tracker?.close()
-    input.dispose()
+    try {
+      await gazeModel?.close()
+    } catch (error) {
+      console.warn('Could not close the gaze model.', error)
+    }
+    try {
+      tracker?.close()
+    } catch (error) {
+      console.warn('Could not close the face model.', error)
+    }
+    try {
+      input?.dispose()
+    } catch (error) {
+      console.warn('Could not dispose of the input.', error)
+    }
   }
 }

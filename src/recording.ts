@@ -6,7 +6,7 @@ const recordingFormats = [
   'video/mp4',
 ]
 
-type CameraStatus = 'closed' | 'requesting' | 'ready' | 'recording' | 'stopping'
+export type CameraStatus = 'closed' | 'requesting' | 'ready' | 'starting' | 'recording' | 'stopping'
 
 function permissionError(error: unknown) {
   const name = error instanceof Error ? error.name : ''
@@ -39,7 +39,7 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
     const active = recorder.current
     recorder.current = null
     if (active) {
-      active.onstop = active.onerror = active.ondataavailable = null
+      active.onstart = active.onstop = active.onerror = active.ondataavailable = null
       if (active.state !== 'inactive') active.stop()
     }
     release(current.current)
@@ -97,11 +97,17 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
   }
 
   function start() {
-    if (!current.current || recorder.current) return
+    if (status !== 'ready' || !current.current || recorder.current) return
     try {
       const mimeType = recordingFormats.find((type) => MediaRecorder.isTypeSupported(type))
       const active = new MediaRecorder(current.current, { mimeType, videoBitsPerSecond: 6_000_000 })
       const chunks: Blob[] = []
+      active.onstart = () => {
+        if (recorder.current !== active) return
+        started.current = performance.now()
+        setElapsed(0)
+        setStatus('recording')
+      }
       active.ondataavailable = (event) => {
         if (event.data.size) chunks.push(event.data)
       }
@@ -119,10 +125,8 @@ export function useRecording(onFile: (file: File) => void, onError: (message: st
         else onError('The recording was empty. Start a new recording and let it run for a few seconds.')
       }
       recorder.current = active
+      setStatus('starting')
       active.start(500)
-      started.current = performance.now()
-      setElapsed(0)
-      setStatus('recording')
     } catch {
       close()
       onError('The browser could not start video recording. Try again or upload a video.')

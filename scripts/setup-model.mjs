@@ -6,6 +6,7 @@ const sha256 = '64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff
 const destination = new URL('../public/vision/', import.meta.url)
 const model = new URL('face_landmarker.task', destination)
 const wasm = new URL('../node_modules/@mediapipe/tasks-vision/wasm/', import.meta.url)
+const onnxRuntime = new URL('../node_modules/onnxruntime-web/dist/', import.meta.url)
 const notices = new URL('../public/third-party/', import.meta.url)
 const hash = (bytes) => createHash('sha256').update(bytes).digest('hex')
 
@@ -25,6 +26,9 @@ if (!cached || hash(cached) !== sha256) {
 }
 for (const file of (await readdir(wasm)).filter((name) => name.startsWith('vision_wasm_module_'))) {
   await copyFile(new URL(file, wasm), new URL(file, destination))
+}
+for (const file of ['ort.wasm.min.mjs', 'ort-wasm-simd-threaded.mjs', 'ort-wasm-simd-threaded.wasm']) {
+  await copyFile(new URL(file, onnxRuntime), new URL(file, destination))
 }
 
 await mkdir(notices, { recursive: true })

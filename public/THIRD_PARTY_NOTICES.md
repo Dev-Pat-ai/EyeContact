@@ -7,6 +7,8 @@
 | Mediabunny, 1.66.7 | MPL 2.0. [Corresponding TypeScript source](https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.7.tgz) · [Upstream repository](https://github.com/Vanilagy/mediabunny) · [License text](third-party/mediabunny-LICENSE.txt) |
 | React and React DOM, 19.3.1, and Scheduler | MIT. [React source](https://github.com/facebook/react) · [React license](third-party/react-LICENSE.txt) · [React DOM license](third-party/react-dom-LICENSE.txt) · [Scheduler license](third-party/scheduler-LICENSE.txt) |
 | Vite and the React plugin | MIT. [Vite source](https://github.com/vitejs/vite) · [Vite license](third-party/vite-LICENSE.txt) · [React plugin](https://github.com/vitejs/vite-plugin-react) |
+| Intel `gaze-estimation-adas-0002` | Apache 2.0. [Model and source weights](https://github.com/openvinotoolkit/open_model_zoo/tree/master/models/intel/gaze-estimation-adas-0002), [license](gaze/LICENSE.open-model-zoo.txt) |
+| ONNX Runtime Web, 1.31.1 | MIT. [Source](https://github.com/microsoft/onnxruntime/tree/v1.31.1), [license](gaze/LICENSE.onnxruntime.txt), [upstream notices](gaze/ThirdPartyNotices.onnxruntime.txt) |
 | TypeScript | Apache 2.0. [Source and license](https://github.com/microsoft/TypeScript/blob/main/LICENSE.txt) |
 
-The license text files are copied from the installed packages by `npm run setup`. This app uses unmodified upstream packages and model weights. The gaze warp is implemented in the app.
+`npm run setup` copies the dependency licenses that ship with installed packages. The Intel model's FP16 OpenVINO IR from Open Model Zoo 2023.0 was converted to ONNX opset 17 with `openvino2onnx` 1.1.0 and ONNX 1.18.0. The gaze warp is implemented in the app.

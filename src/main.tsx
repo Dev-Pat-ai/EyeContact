@@ -1,9 +1,12 @@
 import { useEffect, useRef, useState, type DragEvent } from 'react'
 import { createRoot } from 'react-dom/client'
 import type { SkipReason, Strength } from './gaze'
+import { Icon } from './icons'
 import { clock, inspectClip, type Clip } from './media'
+import { MicrophoneMeter } from './microphone'
 import { useRecording } from './recording'
 import type { Diagnostics, RenderResult, RenderUpdate } from './render'
+import { TeleprompterOverlay, TeleprompterSettings, useTeleprompter } from './teleprompter'
 import './style.css'
 
 type View = 'original' | 'corrected' | 'compare'
@@ -81,7 +84,12 @@ function App() {
     typeof OffscreenCanvas !== 'undefined' && typeof Worker !== 'undefined'
 
   const camera = useRecording((file) => { void importFile(file, true) }, setError)
+  const prompter = useTeleprompter(camera.status)
   const cameraOpen = camera.status !== 'closed'
+  const recording = camera.status === 'recording'
+  const saving = camera.status === 'stopping'
+  const starting = camera.status === 'starting'
+  const showPrompter = !!camera.stream && prompter.enabled && prompter.hasScript
   const locked = cameraOpen || importing || !!job
   const selectedUrl = view === 'original' ? clip?.url : result?.url
   const comparing = view === 'compare' && !cameraOpen
@@ -136,7 +144,7 @@ function App() {
   }
 
   async function importFile(file: File, recorded = false) {
-    if (importer.current || setup.current) return
+    if (importer.current || setup.current || (cameraOpen && !recorded)) return
     const controller = new AbortController()
     importer.current = controller
     setError('')
@@ -169,7 +177,7 @@ function App() {
   }
 
   async function apply() {
-    if (!clip || !previewReady || importer.current || setup.current || !renderSupported) return
+    if (!clip || !previewReady || locked || importer.current || setup.current || !renderSupported) return
     setError('')
     setNotice('')
     pausePreview()
@@ -286,7 +294,7 @@ function App() {
   }
 
   function openCamera() {
-    if (locked) return
+    if (locked || importer.current || setup.current) return
     setError('')
     setNotice('')
     pausePreview()
@@ -306,7 +314,7 @@ function App() {
   if (clip && previewReady) hint = 'The original stays available after rendering.'
   if (result) hint = 'Use Compare to inspect both versions at the same time.'
   if (stale) hint = `Current preview uses ${strengthName[result.strength]}. Apply again to use ${strengthName[strength]} and enable download.`
-  if (cameraOpen) hint = 'Finish or close the camera to apply correction.'
+  if (cameraOpen) hint = 'Available after recording.'
   if (importing) hint = 'Checking the video and reading its duration.'
   if (!renderSupported) hint = 'Correction needs WebCodecs and OffscreenCanvas. Try a recent Chrome or Edge.'
   const jobText = job?.phase === 'render'
@@ -317,22 +325,38 @@ function App() {
     <>
       <header className="app-header">
         <div className="shell header-inner">
-          <div className="brand"><span className="brand-icon" aria-hidden="true"><i /></span><span>Tingin</span><h1>Eye Contact Studio</h1></div>
-          <span className="privacy"><span aria-hidden="true" /> On this device</span>
+          <div className="brand"><Icon name="eye" /><strong>Tingin</strong><span>Eye Contact Studio</span></div>
+          <span className="privacy"><Icon name="device" />On-device processing</span>
         </div>
       </header>
       <main className="shell">
+        <div className="studio-heading">
+          <div className="studio-intro"><h1>Recording Studio</h1><p>Record your next take with a little guidance.</p></div>
+          <div className="sources">
+            <button type="button" className="button primary" disabled={locked} onClick={openCamera}>
+              <Icon name="camera" />{clip?.recorded && !cameraOpen ? 'Retake' : 'Record Video'}
+            </button>
+            <button type="button" className="button secondary" disabled={locked} onClick={() => picker.current?.click()}>
+              <Icon name="upload" />Upload Video
+            </button>
+            <input ref={picker} type="file" accept="video/*,.mp4,.webm,.mov,.m4v,.mkv" hidden onChange={(event) => {
+              const file = event.currentTarget.files?.[0]
+              event.currentTarget.value = ''
+              if (file && !locked) void importFile(file)
+            }} />
+          </div>
+        </div>
         <div className="workspace">
           <section className="preview card" aria-labelledby="preview-title">
             <div className="preview-header">
-              <h2 id="preview-title">Video preview</h2>
+              <h2 id="preview-title">{cameraOpen || !clip ? 'Camera preview' : 'Video preview'}</h2>
               <div className="compare" role="group" aria-label="Preview version">
-                <button type="button" aria-pressed={view === 'original'} onClick={() => switchView('original')} disabled={!clip || cameraOpen}>Original</button>
-                <button type="button" aria-pressed={view === 'corrected'} onClick={() => switchView('corrected')} disabled={!result || cameraOpen} title={result ? undefined : 'Apply correction to unlock this preview'}>Corrected</button>
-                <button type="button" aria-pressed={view === 'compare'} onClick={() => switchView('compare')} disabled={!result || cameraOpen} title="Play both videos side by side">Compare</button>
+                <button type="button" aria-pressed={view === 'original' || cameraOpen} onClick={() => switchView('original')} disabled={!clip || locked}>Original</button>
+                <button type="button" aria-pressed={view === 'corrected' && !cameraOpen} onClick={() => switchView('corrected')} disabled={!result || locked} title={result ? undefined : 'Apply correction to unlock this preview'}>Corrected</button>
+                <button type="button" aria-pressed={comparing} onClick={() => switchView('compare')} disabled={!result || locked} title="Play both videos side by side">Compare</button>
               </div>
             </div>
-            <div className={`stage${dragging ? ' dragging' : ''}${comparing ? ' stage-compare' : ''}`}
+            <div className={`stage${dragging ? ' dragging' : ''}${comparing ? ' stage-compare' : ''}${cameraOpen ? ' stage-camera' : ''}${showPrompter ? ' stage-prompter' : ''}${recording ? ' stage-recording' : ''}`}
               style={comparing && clip ? { aspectRatio: 2 * clip.width / clip.height } : undefined}
               onDragEnter={(event) => {
                 if (!event.dataTransfer.types.includes('Files')) return
@@ -373,22 +397,34 @@ function App() {
               {stale && view !== 'original' && !cameraOpen && <span className="stale-preview">Previous strength</span>}
               {camera.stream && <video className="live" ref={live} autoPlay muted playsInline aria-label="Live camera preview" />}
               {camera.status === 'requesting' && <div className="stage-message"><strong>Opening camera</strong><span>Allow camera and microphone access to continue.</span></div>}
-              {camera.status === 'recording' && <div className="recording" aria-live="off"><i /> Recording <span>{clock(camera.elapsed)}</span></div>}
+              {recording && <div className="recording" aria-label={`Recording ${clock(camera.elapsed)}`}><i /> <strong>REC</strong> <span>{clock(camera.elapsed)}</span></div>}
+              {showPrompter && <TeleprompterOverlay prompter={prompter} />}
               {!clip && !cameraOpen && <div className="stage-message">
-                <span className="focus-graphic" aria-hidden="true"><i /></span>
+                <span className="focus-graphic" aria-hidden="true"><Icon name="camera" /></span>
                 <strong>{dragging ? 'Drop your video here' : 'Add a video'}</strong>
                 <span>{importing ? 'Opening your video…' : 'Drop an MP4 or WebM here, or choose a source.'}</span>
               </div>}
               {dragging && clip && <div className="stage-message drag-message"><strong>Drop your video here</strong></div>}
             </div>
-            {cameraOpen ? <div className="camera-actions">
-              {camera.stream && <span className="mic-status" data-live={camera.mic}><i aria-hidden="true" />{camera.mic ? 'Microphone on' : 'Microphone unavailable'}</span>}
-              {camera.status === 'ready' && <button type="button" className="button primary" onClick={camera.start}>Start recording</button>}
-              {camera.status === 'recording' && <button type="button" className="button stop" onClick={camera.stop}>Stop recording</button>}
-              {camera.status === 'stopping' && <span>Saving recording…</span>}
-              {(camera.status === 'ready' || camera.status === 'requesting') && <button type="button" className="button secondary" onClick={camera.close}>{camera.status === 'requesting' ? 'Cancel' : 'Close camera'}</button>}
-            </div> : <div className="transport">
-              <button type="button" className="play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><i className={playing ? 'pause-icon' : 'play-icon'} /></button>
+            {cameraOpen ? <>
+              <div className="camera-actions">
+                {camera.stream && <div className="mic-monitor">
+                  <span className="mic-status"><Icon name="mic" />{camera.mic ? 'Mic on' : 'Mic unavailable'}</span>
+                  <MicrophoneMeter stream={camera.stream} active={camera.mic} />
+                </div>}
+                {camera.stream && <button type="button" className="button primary record-action" disabled={starting || saving}
+                  onClick={recording ? camera.stop : camera.start}>
+                  <Icon name={recording || saving ? 'stop' : 'camera'} />
+                  {recording ? 'Stop recording' : saving ? 'Saving recording…' : starting ? 'Starting recording…' : 'Start recording'}
+                </button>}
+                <button type="button" className="button secondary close-camera" disabled={starting || saving}
+                  onClick={recording ? camera.stop : camera.close}>
+                  <Icon name="camera" />{camera.status === 'requesting' ? 'Cancel' : 'Close camera'}
+                </button>
+              </div>
+              <p className="preview-note"><Icon name="info" />Your script is visible only to you — not in the recording.</p>
+            </> : <div className="transport">
+              <button type="button" className="button secondary play" aria-label={playing ? 'Pause' : 'Play'} disabled={!playable} onClick={playPause}><Icon name={playing ? 'pause' : 'play'} /></button>
               <span className="time">{readout}</span>
               <input type="range" aria-label="Seek video" aria-valuetext={readout} min="0" max={clip?.duration ?? 0} step="0.01"
                 value={Math.min(time, clip?.duration ?? 0)} disabled={!playable} onChange={(event) => {
@@ -399,30 +435,17 @@ function App() {
                 }} />
               <span className="time">{clock(clip?.duration ?? 0)}</span>
             </div>}
-            <div className="file-bar">
+            {!cameraOpen && <div className="file-bar">
               {clip ? <>
                 <div className="file-details"><strong title={clip.file.name}>{clip.file.name}</strong><span>{clock(clip.duration)} · {clip.width} × {clip.height}</span></div>
                 <button type="button" className="text-button" disabled={locked} onClick={() => download(clip.url, clip.file.name)}>Download original</button>
               </> : <span>Recommended formats · MP4 and WebM</span>}
-            </div>
+            </div>}
           </section>
-          <aside className="settings card" aria-label="Source and correction">
+          <aside className="settings card" aria-label="Studio controls">
             {error && <p className="feedback error" role="alert">{error}</p>}
             {notice && <p className="feedback" role="status">{notice}</p>}
-            <section className="settings-section">
-              <h2>Video source</h2>
-              <div className="sources">
-                <button type="button" className="button secondary" disabled={locked} onClick={openCamera}>
-                  <i className="camera-icon" aria-hidden="true" />{clip?.recorded ? 'Retake' : 'Record Video'}
-                </button>
-                <button type="button" className="button secondary" disabled={locked} onClick={() => picker.current?.click()}><i className="upload-icon" aria-hidden="true" />Upload Video</button>
-              </div>
-              <input ref={picker} type="file" accept="video/*,.mp4,.webm,.mov,.m4v,.mkv" hidden onChange={(event) => {
-                const file = event.currentTarget.files?.[0]
-                event.currentTarget.value = ''
-                if (file) void importFile(file)
-              }} />
-            </section>
+            <TeleprompterSettings prompter={prompter} />
             <section className="settings-section">
               <h2>Eye contact <span className="tag">Experimental</span></h2>
               <fieldset disabled={locked}>
@@ -432,7 +455,7 @@ function App() {
                   <label><input type="radio" name="strength" checked={strength === 'stronger'} onChange={() => setStrength('stronger')} />Stronger</label>
                 </div>
               </fieldset>
-              <button type="button" className="button primary apply" disabled={locked || !clip || !previewReady || !renderSupported} onClick={apply}>Apply Eye Contact</button>
+              <button type="button" className="button primary apply" disabled={locked || !clip || !previewReady || !renderSupported} onClick={apply}><Icon name="wand" />Apply Eye Contact</button>
               {!job && <p className={`setting-note${stale ? ' stale-note' : ''}`} role="status">{hint}</p>}
               {result && !locked && !stale && <button type="button" className="text-button example"
                 onClick={() => switchView('compare', result.exampleTime)}>Inspect an adjusted frame</button>}
@@ -444,10 +467,10 @@ function App() {
             </section>
             <section className="settings-section export">
               <h2>Export</h2>
-              <button type="button" className="button secondary download" disabled={!result || locked || stale} onClick={() => {
+              <button type="button" className="button primary download" disabled={!result || locked || stale} onClick={() => {
                 if (result && !stale) download(result.url, `${name}-eye-contact.${result.format}`)
-              }}><i className="download-icon" aria-hidden="true" />{format ? `Download ${format}` : 'Download'}</button>
-              <p className="setting-note">{stale ? 'Apply the selected strength to download.' : result ? 'Includes the original audio when present.' : 'Available after a corrected render.'}</p>
+              }}><Icon name="download" />{format ? `Download ${format}` : 'Download video'}</button>
+              <p className="setting-note">{stale ? 'Apply the selected strength to download.' : result ? 'Includes the original audio when present.' : 'Apply correction to enable download.'}</p>
             </section>
             {diagnostics && <ProcessingDetails report={diagnostics} name={name} />}
           </aside>
